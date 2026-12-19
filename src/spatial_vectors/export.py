@@ -236,8 +236,17 @@ def export_web_bundle(
     geojson_path = web_data_dir / "hexes.geojson"
     geojson_path.write_text(json.dumps({"type": "FeatureCollection", "features": features_geo}, separators=(",", ":")))
 
-    # Quantize embeddings to 4 decimals for compact, fast-loading browser JSON
-    emb_bundle = {
+    # Export L2-normalized embeddings as compact little-endian Int16 binary matrices
+    # (values in [-1, 1] scaled by 32767 -> ~3e-5 precision, ~650 KB per model instead of ~7 MB JSON)
+    hetero_i16 = np.clip(np.round(z_hetero * 32767.0), -32767, 32767).astype("<i2")
+    base_i16 = np.clip(np.round(z_base * 32767.0), -32767, 32767).astype("<i2")
+
+    hetero_bin_path = web_data_dir / "embeddings_hetero.bin"
+    base_bin_path = web_data_dir / "embeddings_baseline.bin"
+    hetero_i16.tofile(hetero_bin_path)
+    base_i16.tofile(base_bin_path)
+
+    meta_bundle = {
         "study_area": {
             "name": study_area.name,
             "h3_res": study_area.h3_res,
@@ -251,21 +260,33 @@ def export_web_bundle(
         },
         "dim": int(z_hetero.shape[1]),
         "count": int(z_hetero.shape[0]),
-        "hetero": np.round(z_hetero, 4).tolist(),
-        "baseline": np.round(z_base, 4).tolist(),
+        "quantization": "int16_unit_32767",
         "landmarks": landmarks_out,
         "clusters": cluster_profiles,
         "graph_meta": graph_meta,
         "evaluation": eval_report,
     }
-    emb_path = web_data_dir / "embeddings.json"
-    emb_path.write_text(json.dumps(emb_bundle, separators=(",", ":")))
+    meta_path = web_data_dir / "metadata.json"
+    meta_path.write_text(json.dumps(meta_bundle, separators=(",", ":")))
+
+    # Remove legacy bloated JSON if present
+    legacy_emb = web_data_dir / "embeddings.json"
+    if legacy_emb.exists():
+        legacy_emb.unlink()
 
     logger.info(
-        "Exported web bundle -> %s (%.2f MB) and %s (%.2f MB)",
+        "Exported web bundle -> %s (%.2f MB), %s (%.1f KB), %s + %s (%.2f MB total)",
         geojson_path.name,
         geojson_path.stat().st_size / 1e6,
-        emb_path.name,
-        emb_path.stat().st_size / 1e6,
+        meta_path.name,
+        meta_path.stat().st_size / 1e3,
+        hetero_bin_path.name,
+        base_bin_path.name,
+        (hetero_bin_path.stat().st_size + base_bin_path.stat().st_size) / 1e6,
     )
-    return {"geojson": geojson_path, "embeddings": emb_path}
+    return {
+        "geojson": geojson_path,
+        "metadata": meta_path,
+        "hetero_bin": hetero_bin_path,
+        "baseline_bin": base_bin_path,
+    }

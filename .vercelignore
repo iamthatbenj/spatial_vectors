@@ -1,0 +1,14 @@
+# Exclude Python pipeline, raw OSM data, and virtual environments from Vercel uploads
+# Leading slashes anchor patterns to the repo root so web/data/ is preserved.
+/.git
+/.venv
+/data/
+/src/
+/tests/
+/pyproject.toml
+/uv.lock
+/CONTEXT.md
+/README.md
+/.pytest_cache
+/.ruff_cache
+__pycache__

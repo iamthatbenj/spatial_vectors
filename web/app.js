@@ -9,6 +9,8 @@ const CLUSTER_PALETTE = [
 const state = {
   geojson: null,
   bundle: null,
+  embeddings: { hetero: null, baseline: null }, // Flat Float32Array [count * dim]
+  dim: 64,
   model: "hetero",      // "hetero" | "baseline"
   mode: "similarity",   // "similarity" | "clusters" | "umap"
   selectedIdx: null,
@@ -36,19 +38,39 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.asin(Math.sqrt(Math.min(1, a)));
 }
 
-function dot(a, b) {
+function decodeInt16Embeddings(buffer) {
+  const i16 = new Int16Array(buffer);
+  const f32 = new Float32Array(i16.length);
+  const inv = 1.0 / 32767.0;
+  for (let i = 0; i < i16.length; i++) {
+    f32[i] = i16[i] * inv;
+  }
+  return f32;
+}
+
+function dotPair(flatEmb, idxA, idxB, dim) {
+  const offA = idxA * dim;
+  const offB = idxB * dim;
   let s = 0.0;
-  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  for (let k = 0; k < dim; k++) {
+    s += flatEmb[offA + k] * flatEmb[offB + k];
+  }
   return s;
 }
 
 function computeAllSimilarities(queryIdx, modelKey) {
-  const emb = state.bundle[modelKey];
-  const q = emb[queryIdx];
-  const n = emb.length;
+  const emb = state.embeddings[modelKey];
+  const dim = state.dim;
+  const n = state.bundle.count;
+  const qOff = queryIdx * dim;
   const sims = new Float32Array(n);
   for (let i = 0; i < n; i++) {
-    sims[i] = dot(q, emb[i]);
+    const off = i * dim;
+    let s = 0.0;
+    for (let k = 0; k < dim; k++) {
+      s += emb[qOff + k] * emb[off + k];
+    }
+    sims[i] = s;
   }
   return sims;
 }
@@ -178,8 +200,8 @@ function renderComparisonPanel() {
   const badge = document.getElementById("compare-score-badge");
   const legB = document.getElementById("compare-legend-b");
   if (propsB) {
-    const cosH = dot(state.bundle.hetero[propsA.idx], state.bundle.hetero[propsB.idx]);
-    const cosB = dot(state.bundle.baseline[propsA.idx], state.bundle.baseline[propsB.idx]);
+    const cosH = dotPair(state.embeddings.hetero, propsA.idx, propsB.idx, state.dim);
+    const cosB = dotPair(state.embeddings.baseline, propsA.idx, propsB.idx, state.dim);
     const dist = haversineKm(propsA.lat, propsA.lon, propsB.lat, propsB.lon);
     badge.textContent = `GNN ${cosH.toFixed(3)} · Base ${cosB.toFixed(3)} (${dist.toFixed(1)} km)`;
     legB.style.display = "inline";
@@ -440,16 +462,33 @@ function setupControls() {
 async function init() {
   const statusEl = document.getElementById("loading-status");
   try {
-    statusEl.textContent = "Loading hex geometry and 64-dim embeddings…";
-    const [geoRes, embRes] = await Promise.all([
-      fetch("./data/hexes.geojson"),
-      fetch("./data/embeddings.json"),
-    ]);
-    if (!geoRes.ok || !embRes.ok) {
-      throw new Error("Run `uv run spatial-vectors run-all` first to generate web/data/*.json");
+    statusEl.textContent = "Loading hex geometry and compact binary embeddings…";
+    const urls = [
+      "./data/hexes.geojson",
+      "./data/metadata.json",
+      "./data/embeddings_hetero.bin",
+      "./data/embeddings_baseline.bin",
+    ];
+    const [geoRes, metaRes, heteroBinRes, baseBinRes] = await Promise.all(
+      urls.map((u) => fetch(u, { credentials: "same-origin" }))
+    );
+    const failed = [geoRes, metaRes, heteroBinRes, baseBinRes]
+      .map((r, i) => (r.ok ? null : `${urls[i]} (HTTP ${r.status})`))
+      .filter(Boolean);
+    if (failed.length > 0) {
+      throw new Error(`Failed to load web data assets: ${failed.join(", ")}`);
     }
-    state.geojson = await geoRes.json();
-    state.bundle = await embRes.json();
+    const [geojson, meta, heteroBuf, baseBuf] = await Promise.all([
+      geoRes.json(),
+      metaRes.json(),
+      heteroBinRes.arrayBuffer(),
+      baseBinRes.arrayBuffer(),
+    ]);
+    state.geojson = geojson;
+    state.bundle = meta;
+    state.dim = meta.dim;
+    state.embeddings.hetero = decodeInt16Embeddings(heteroBuf);
+    state.embeddings.baseline = decodeInt16Embeddings(baseBuf);
 
     const n = state.geojson.features.length;
     state.lats = new Float32Array(n);

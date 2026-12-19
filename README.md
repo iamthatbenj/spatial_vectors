@@ -13,10 +13,18 @@ uv sync
 # 2. Run the full end-to-end pipeline (download OSM -> grid -> features -> graph -> train -> evaluate -> export)
 uv run spatial-vectors run-all
 
-# 3. Serve the interactive MapLibre GL explorer
+# 3. Serve the interactive MapLibre GL explorer locally
 python3 -m http.server 8000 --directory web
 # Open http://localhost:8000 in your browser
 ```
+
+## Deploying to Vercel
+
+The `web/` explorer is a zero-build static site configured via [`vercel.json`](vercel.json) (`outputDirectory: "web"`, `framework: null`, `buildCommand: ""`) with compact binary Int16 embeddings (`web/data/embeddings_*.bin`, ~650 KB each) and `.vercelignore` excluding the Python pipeline and raw OSM extracts.
+
+1. Push the branch containing `vercel.json` and `web/data/` to GitHub.
+2. In the [Vercel Dashboard](https://vercel.com/new), import `iamthatbenj/spatial_vectors` — Vercel will pick up `vercel.json` automatically with no build step or environment variables needed.
+3. Whenever you re-train or tweak features locally, run `uv run spatial-vectors export` and push updated `web/data/` files to trigger an automatic redeploy.
 
 ## Individual Pipeline Steps
 
