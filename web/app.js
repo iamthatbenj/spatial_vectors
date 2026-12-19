@@ -463,14 +463,20 @@ async function init() {
   const statusEl = document.getElementById("loading-status");
   try {
     statusEl.textContent = "Loading hex geometry and compact binary embeddings…";
-    const [geoRes, metaRes, heteroBinRes, baseBinRes] = await Promise.all([
-      fetch("./data/hexes.geojson"),
-      fetch("./data/metadata.json"),
-      fetch("./data/embeddings_hetero.bin"),
-      fetch("./data/embeddings_baseline.bin"),
-    ]);
-    if (!geoRes.ok || !metaRes.ok || !heteroBinRes.ok || !baseBinRes.ok) {
-      throw new Error("Run `uv run spatial-vectors export` first to generate web/data/*");
+    const urls = [
+      "./data/hexes.geojson",
+      "./data/metadata.json",
+      "./data/embeddings_hetero.bin",
+      "./data/embeddings_baseline.bin",
+    ];
+    const [geoRes, metaRes, heteroBinRes, baseBinRes] = await Promise.all(
+      urls.map((u) => fetch(u, { credentials: "same-origin" }))
+    );
+    const failed = [geoRes, metaRes, heteroBinRes, baseBinRes]
+      .map((r, i) => (r.ok ? null : `${urls[i]} (HTTP ${r.status})`))
+      .filter(Boolean);
+    if (failed.length > 0) {
+      throw new Error(`Failed to load web data assets: ${failed.join(", ")}`);
     }
     const [geojson, meta, heteroBuf, baseBuf] = await Promise.all([
       geoRes.json(),
