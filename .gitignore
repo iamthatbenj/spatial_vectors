@@ -12,9 +12,11 @@ data/raw/
 data/processed/
 data/models/
 
-# Generated web bundle (reproducible via export)
-web/data/*.json
-web/data/*.geojson
+# Legacy unquantized web JSON (compact binary web/data/* assets are tracked for Vercel hosting)
+web/data/embeddings.json
+
+# Vercel local metadata
+.vercel/
 
 # OS / editor
 .DS_Store
