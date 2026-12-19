@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spatial Vectors — DC Metro HeteroGNN Explorer</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <link href="./style.css" rel="stylesheet" />
+</head>
+<body>
+  <div id="map"></div>
+
+  <div id="loading" class="loading-overlay">
+    <div style="font-weight:700; font-size:16px;">Loading DC Metro Spatial Vectors…</div>
+    <div class="hint" id="loading-status">Fetching H3 hex grid &amp; 64-dim embeddings</div>
+  </div>
+
+  <!-- Left Controls Panel -->
+  <aside class="panel panel-left">
+    <div class="panel-header">
+      <h1>Spatial Vectors <span class="badge">HeteroGNN</span></h1>
+      <p class="subtitle">
+        Washington, DC extended metro · H3 Res 8 + 5% halo · Click any hex to discover nuanced structural twins.
+      </p>
+    </div>
+
+    <div class="panel-scroll">
+      <div>
+        <div class="section-label"><span>Embedding Model</span><span id="query-ms"></span></div>
+        <div class="segmented" id="model-toggle">
+          <button class="seg-btn active" data-model="hetero">HeteroGNN (3-hop)</button>
+          <button class="seg-btn" data-model="baseline">Tabular Baseline</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-label"><span>Map View Mode</span></div>
+        <div class="segmented cols-3" id="mode-toggle">
+          <button class="seg-btn active" data-mode="similarity">Similarity</button>
+          <button class="seg-btn" data-mode="clusters">Clusters</button>
+          <button class="seg-btn" data-mode="umap">UMAP RGB</button>
+        </div>
+      </div>
+
+      <div id="similarity-controls" class="card" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="control-row">
+          <div class="section-label" style="margin:0;">
+            <span>Min Distance for Top-K Twins</span>
+            <strong id="min-dist-val">2.0 km</strong>
+          </div>
+          <input id="min-dist-slider" type="range" min="0" max="20" step="0.5" value="2.0" />
+        </div>
+        <div class="control-row">
+          <div class="section-label" style="margin:0;">
+            <span>Top-K Highlighted Matches</span>
+            <strong id="topk-val">10</strong>
+          </div>
+          <input id="topk-slider" type="range" min="3" max="25" step="1" value="10" />
+        </div>
+        <div>
+          <div class="legend-bar"></div>
+          <div class="legend-labels">
+            <span>Dissimilar (-0.5)</span>
+            <span>Neutral (0.2)</span>
+            <span>Twin (1.0)</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="cluster-legend-card" class="card" style="display:none;">
+        <div class="section-label">
+          <span>Semantic Archetypes (K-Means)</span>
+          <button id="clear-cluster-btn" class="pill-btn" style="padding:2px 6px; font-size:10px;">Show All</button>
+        </div>
+        <div id="cluster-legend" class="match-list"></div>
+      </div>
+
+      <div>
+        <div class="section-label"><span>DC Landmark Presets</span></div>
+        <div id="landmark-pills" class="pill-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-label"><span>Evaluation: HeteroGNN vs Baseline</span></div>
+        <div id="eval-stats" class="stats-grid"></div>
+        <div id="graph-stats" class="hint" style="margin-top:8px;"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Right Inspector & Similarity Results Panel -->
+  <aside class="panel panel-right">
+    <div class="panel-header">
+      <h1 id="selected-title" style="font-size:14.5px;">Select a Hex on the Map</h1>
+      <p class="subtitle" id="selected-subtitle">Click any H3 cell or landmark preset to query structural similarity.</p>
+    </div>
+
+    <div class="panel-scroll">
+      <div class="card" id="compare-card">
+        <div class="section-label">
+          <span>Feature &amp; Context Breakdown</span>
+          <span id="compare-score-badge" style="color:var(--accent-2); font-weight:700;"></span>
+        </div>
+        <div class="hint" id="compare-legend" style="margin-bottom:8px;">
+          <span class="legend-dot dot-a"></span>Selected hex
+          <span id="compare-legend-b" style="display:none; margin-left:10px;">
+            <span class="legend-dot dot-b"></span><span id="compare-b-name">Compared match</span>
+          </span>
+        </div>
+        <div id="feature-bars" class="bar-table"></div>
+        <div id="context-chips" class="ctx-chips"></div>
+      </div>
+
+      <div>
+        <div class="section-label">
+          <span>Top Structural Twins</span>
+          <span id="matches-subtitle"></span>
+        </div>
+        <div id="top-matches" class="match-list"></div>
+      </div>
+
+      <div>
+        <div class="section-label"><span>Most Dissimilar Areas</span></div>
+        <div id="bottom-matches" class="match-list"></div>
+      </div>
+    </div>
+  </aside>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

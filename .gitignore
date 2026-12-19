@@ -1,0 +1,22 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Raw & intermediate geospatial/model artifacts
+data/raw/
+data/processed/
+data/models/
+
+# Generated web bundle (reproducible via export)
+web/data/*.json
+web/data/*.geojson
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
