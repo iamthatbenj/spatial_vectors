@@ -125,8 +125,27 @@ def export_web_bundle(
     eval_path = models_dir / "evaluation_report.json"
     eval_report = json.loads(eval_path.read_text()) if eval_path.exists() else {}
 
+    hyp_path = models_dir / "modality_hypotheses.json"
+    multimodal_report = json.loads(hyp_path.read_text()) if hyp_path.exists() else None
+
     z_hetero_all = np.load(models_dir / "embeddings_hetero.npy")
     z_base_all = np.load(models_dir / "embeddings_baseline.npy")
+
+    mm_emb_path = models_dir / "embeddings_multimodal.npy"
+    mm_gates_path = models_dir / "gates_multimodal.npy"
+    has_multimodal = mm_emb_path.exists() and mm_gates_path.exists()
+    z_mm_all = np.load(mm_emb_path) if has_multimodal else None
+    gates_mm_all = np.load(mm_gates_path) if has_multimodal else None
+    shift_terr = (
+        np.load(models_dir / "twin_shift_terrain.npy")
+        if (models_dir / "twin_shift_terrain.npy").exists()
+        else None
+    )
+    shift_cen = (
+        np.load(models_dir / "twin_shift_census.npy")
+        if (models_dir / "twin_shift_census.npy").exists()
+        else None
+    )
 
     core_mask = grid_wgs84["is_core"].values.astype(bool)
     core_grid = grid_wgs84[core_mask].reset_index(drop=True)
@@ -135,10 +154,14 @@ def export_web_bundle(
 
     z_hetero = z_hetero_all[core_mask]
     z_base = z_base_all[core_mask]
+    z_mm = z_mm_all[core_mask] if z_mm_all is not None else None
+    gates_mm = gates_mm_all[core_mask] if gates_mm_all is not None else None
 
     # Ensure exact unit L2 norms
     z_hetero = z_hetero / np.maximum(np.linalg.norm(z_hetero, axis=1, keepdims=True), 1e-12)
     z_base = z_base / np.maximum(np.linalg.norm(z_base, axis=1, keepdims=True), 1e-12)
+    if z_mm is not None:
+        z_mm = z_mm / np.maximum(np.linalg.norm(z_mm, axis=1, keepdims=True), 1e-12)
 
     logger.info("Computing K-Means semantic clusters (k=%d) and 3D UMAP RGB colors...", cfg.num_clusters)
     km_h = KMeans(n_clusters=cfg.num_clusters, random_state=cfg.seed, n_init=10)
@@ -147,14 +170,22 @@ def export_web_bundle(
     km_b = KMeans(n_clusters=cfg.num_clusters, random_state=cfg.seed, n_init=10)
     clusters_base = km_b.fit_predict(z_base)
 
+    clusters_mm = None
+    rgb_mm = None
+    if z_mm is not None:
+        km_m = KMeans(n_clusters=cfg.num_clusters, random_state=cfg.seed, n_init=10)
+        clusters_mm = km_m.fit_predict(z_mm)
+        rgb_mm = _umap_to_rgb_hex(z_mm, seed=cfg.seed)
+
     rgb_hetero = _umap_to_rgb_hex(z_hetero, seed=cfg.seed)
     rgb_base = _umap_to_rgb_hex(z_base, seed=cfg.seed)
 
     combined = pd.concat([core_feats, core_ctx.drop(columns=["node_idx"])], axis=1)
-    combined["cluster_hetero"] = clusters_hetero
+    primary_clusters = clusters_mm if clusters_mm is not None else clusters_hetero
+    combined["cluster_primary"] = primary_clusters
 
     cluster_profiles = [
-        _auto_label_cluster(combined[combined["cluster_hetero"] == cid], cid)
+        _auto_label_cluster(combined[combined["cluster_primary"] == cid], cid)
         for cid in range(cfg.num_clusters)
     ]
 
@@ -224,6 +255,28 @@ def export_web_bundle(
             "n_poi": int(row_c["poi_hub_count"]),
             "n_bar": int(row_c["unbridged_water_barriers"]),
         }
+        if clusters_mm is not None and rgb_mm is not None:
+            props["cl_m"] = int(clusters_mm[i])
+            props["rgb_m"] = rgb_mm[i]
+        if "elev_mean_m" in core_ctx.columns:
+            props["elev"] = round(float(row_c["elev_mean_m"]), 1)
+            props["slope"] = round(float(row_c["slope_mean_deg"]), 2)
+            props["tpi"] = round(float(row_c["tpi_macro_m"]), 1)
+        if "median_income_k" in core_ctx.columns:
+            props["inc_k"] = round(float(row_c["median_income_k"]), 1)
+            props["age"] = round(float(row_c["building_age_yrs"]), 1)
+            props["rent"] = round(float(row_c["renter_share"]), 3)
+            props["tr_com"] = round(float(row_c["transit_commute_share"]), 3)
+            props["rowh"] = round(float(row_c["rowhouse_share"]), 3)
+            props["tr_span"] = int(row_c["primary_tract_hex_span"])
+        if gates_mm is not None and gates_mm.shape[1] >= 3:
+            props["g_osm"] = round(float(gates_mm[i, 0]), 3)
+            props["g_terr"] = round(float(gates_mm[i, 1]), 3)
+            props["g_cen"] = round(float(gates_mm[i, 2]), 3)
+        if shift_terr is not None:
+            props["sh_terr"] = round(float(shift_terr[i]), 3)
+        if shift_cen is not None:
+            props["sh_cen"] = round(float(shift_cen[i]), 3)
         features_geo.append(
             {
                 "type": "Feature",
@@ -246,6 +299,12 @@ def export_web_bundle(
     hetero_i16.tofile(hetero_bin_path)
     base_i16.tofile(base_bin_path)
 
+    mm_bin_path = None
+    if z_mm is not None:
+        mm_i16 = np.clip(np.round(z_mm * 32767.0), -32767, 32767).astype("<i2")
+        mm_bin_path = web_data_dir / "embeddings_multimodal.bin"
+        mm_i16.tofile(mm_bin_path)
+
     meta_bundle = {
         "study_area": {
             "name": study_area.name,
@@ -261,10 +320,12 @@ def export_web_bundle(
         "dim": int(z_hetero.shape[1]),
         "count": int(z_hetero.shape[0]),
         "quantization": "int16_unit_32767",
+        "has_multimodal": bool(z_mm is not None),
         "landmarks": landmarks_out,
         "clusters": cluster_profiles,
         "graph_meta": graph_meta,
         "evaluation": eval_report,
+        "multimodal_report": multimodal_report,
     }
     meta_path = web_data_dir / "metadata.json"
     meta_path.write_text(json.dumps(meta_bundle, separators=(",", ":")))
@@ -274,19 +335,24 @@ def export_web_bundle(
     if legacy_emb.exists():
         legacy_emb.unlink()
 
+    bin_bytes = hetero_bin_path.stat().st_size + base_bin_path.stat().st_size
+    if mm_bin_path is not None:
+        bin_bytes += mm_bin_path.stat().st_size
+
     logger.info(
-        "Exported web bundle -> %s (%.2f MB), %s (%.1f KB), %s + %s (%.2f MB total)",
+        "Exported web bundle -> %s (%.2f MB), %s (%.1f KB), binary embeddings (%.2f MB total)",
         geojson_path.name,
         geojson_path.stat().st_size / 1e6,
         meta_path.name,
         meta_path.stat().st_size / 1e3,
-        hetero_bin_path.name,
-        base_bin_path.name,
-        (hetero_bin_path.stat().st_size + base_bin_path.stat().st_size) / 1e6,
+        bin_bytes / 1e6,
     )
-    return {
+    out_paths = {
         "geojson": geojson_path,
         "metadata": meta_path,
         "hetero_bin": hetero_bin_path,
         "baseline_bin": base_bin_path,
     }
+    if mm_bin_path is not None:
+        out_paths["multimodal_bin"] = mm_bin_path
+    return out_paths

@@ -28,6 +28,11 @@ def main(argv: list[str] | None = None) -> None:
     p_dl.add_argument("--force", action="store_true", help="Re-download existing extracts")
 
     sub.add_parser("extract", help="Build H3 + 5% halo grid and extract OSM vector layers")
+    p_extra = sub.add_parser(
+        "extract-extra",
+        help="Fetch and extract orthogonal & multi-scale datasets (Terrarium DEM + Census ACS Tracts)",
+    )
+    p_extra.add_argument("--force", action="store_true", help="Re-download cached Census files")
     sub.add_parser("graph", help="Assemble PyTorch Geometric HeteroData graph")
 
     p_tr = sub.add_parser("train", help="Train Hetero-GraphMAE and tabular baseline models")
@@ -35,6 +40,11 @@ def main(argv: list[str] | None = None) -> None:
     p_tr.add_argument("--baseline-epochs", type=int, default=DEFAULT_MODEL_CONFIG.baseline_epochs)
 
     sub.add_parser("evaluate", help="Evaluate DC landmark probes & embedding health")
+    p_exp = sub.add_parser(
+        "experiments",
+        help="Run multi-scale ablation & orthogonal modality hypothesis-discovery suite",
+    )
+    p_exp.add_argument("--epochs", type=int, default=120)
     sub.add_parser("export", help="Export compact GeoJSON & embeddings bundle to web/data/")
 
     p_all = sub.add_parser("run-all", help="Run the full pipeline end to end")
@@ -56,6 +66,12 @@ def main(argv: list[str] | None = None) -> None:
         grid_wgs84, halo_metric = build_h3_grid(DEFAULT_STUDY_AREA)
         save_h3_grid(grid_wgs84, halo_metric)
         extract_all_features(DEFAULT_STUDY_AREA)
+    elif args.command == "extract-extra":
+        from spatial_vectors.data.census import extract_census_features
+        from spatial_vectors.data.terrain import extract_terrain_features
+
+        extract_terrain_features(DEFAULT_STUDY_AREA)
+        extract_census_features(DEFAULT_STUDY_AREA, force_download=args.force)
     elif args.command == "graph":
         from spatial_vectors.graph.build import build_hetero_graph
 
@@ -69,6 +85,10 @@ def main(argv: list[str] | None = None) -> None:
         from spatial_vectors.evaluate import evaluate_embeddings
 
         evaluate_embeddings(DEFAULT_STUDY_AREA, DEFAULT_MODEL_CONFIG)
+    elif args.command == "experiments":
+        from spatial_vectors.importance import run_multiscale_experiments
+
+        run_multiscale_experiments(DEFAULT_STUDY_AREA, DEFAULT_MODEL_CONFIG, epochs=args.epochs)
     elif args.command == "export":
         from spatial_vectors.export import export_web_bundle
 

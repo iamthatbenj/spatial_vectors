@@ -16,8 +16,10 @@ from sklearn.preprocessing import StandardScaler
 from torch_geometric.data import HeteroData
 
 from spatial_vectors.config import DEFAULT_STUDY_AREA, PROCESSED_DIR, StudyAreaConfig
+from spatial_vectors.data.census import CENSUS_FEATURE_COLS
 from spatial_vectors.data.features import MAJOR_ROAD_CLASSES, POI_CATEGORIES
 from spatial_vectors.data.grid import build_h3_adjacency_pairs, load_h3_grid
+from spatial_vectors.data.terrain import TERRAIN_FEATURE_COLS
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +408,64 @@ def build_hetero_graph(
         np.stack([w_su, w_sv], axis=0) if len(w_su) > 0 else np.empty((2, 0), dtype=np.int64)
     )
 
+    # 8b. Optional multi-scale & orthogonal modalities (Terrain DEM + Census ACS Tracts + Smooth Null Control)
+    terrain_path = processed_dir / "hex_terrain.parquet"
+    tract_path = processed_dir / "entities_tract.parquet"
+    hex_census_path = processed_dir / "hex_census.parquet"
+
+    terrain_df = pd.read_parquet(terrain_path).sort_values("node_idx") if terrain_path.exists() else None
+    tract_gdf = gpd.read_parquet(tract_path) if tract_path.exists() else None
+    hex_census_df = pd.read_parquet(hex_census_path).sort_values("node_idx") if hex_census_path.exists() else None
+
+    if terrain_df is not None:
+        terr_raw = terrain_df[list(TERRAIN_FEATURE_COLS)].values.astype(np.float32)
+        data["hex"].x_terrain = torch.from_numpy(_standardize_matrix(terr_raw))
+        logger.info("Attached orthogonal terrain features to `hex`: shape %s", tuple(data["hex"].x_terrain.shape))
+
+    if tract_gdf is not None and hex_census_df is not None:
+        # Hierarchical 6th node type: coarse Census Tract parent nodes
+        tr_raw = tract_gdf[list(CENSUS_FEATURE_COLS)].values.astype(np.float32)
+        data["tract"].x = torch.from_numpy(_standardize_matrix(tr_raw))
+        data["tract"].num_nodes = len(tract_gdf)
+        data["tract"].hex_span = torch.from_numpy(tract_gdf["hex_span"].values.astype(np.int64))
+
+        tr_e, tr_h = _spatial_join_edges(tract_gdf, halo_metric)
+        data["tract", "contains", "hex"].edge_index = torch.from_numpy(np.stack([tr_e, tr_h], axis=0))
+        data["hex", "in_tract", "tract"].edge_index = torch.from_numpy(np.stack([tr_h, tr_e], axis=0))
+
+        tr_su, tr_sv = _proximity_self_edges(tract_gdf, tolerance_m=25.0)
+        data["tract", "adjacent_tract", "tract"].edge_index = torch.from_numpy(
+            np.stack([tr_su, tr_sv], axis=0) if len(tr_su) > 0 else np.empty((2, 0), dtype=np.int64)
+        )
+
+        # Flat area-weighted tract projection on `hex` (used for naive-concat scale ablation & diagnostics)
+        hc_raw = hex_census_df[list(CENSUS_FEATURE_COLS)].values.astype(np.float32)
+        data["hex"].x_census_flat = torch.from_numpy(_standardize_matrix(hc_raw))
+        data["hex"].primary_tract_idx = torch.from_numpy(hex_census_df["primary_tract_idx"].values.astype(np.int64))
+        data["hex"].primary_tract_hex_span = torch.from_numpy(
+            hex_census_df["primary_tract_hex_span"].values.astype(np.int64)
+        )
+        logger.info(
+            "Attached hierarchical `tract` nodes (%d tracts, %d tract->hex edges, %d tract<->tract edges)",
+            len(tract_gdf),
+            len(tr_e),
+            len(tr_su),
+        )
+
+    # Spatially-smooth random Gaussian null control (6 channels, diffused 5 hops on H3 grid):
+    # Matches coarse spatial autocorrelation of Census/elevation with zero true urban semantics,
+    # serving as a negative control for our importance-discovery diagnostics.
+    rng = np.random.default_rng(12345)
+    null_field = rng.standard_normal((len(grid_wgs84), 6)).astype(np.float32)
+    adj_src, adj_dst = h_u, h_v
+    deg_hex = np.bincount(adj_dst, minlength=len(grid_wgs84)).astype(np.float32)
+    deg_hex = np.maximum(deg_hex, 1.0)
+    for _ in range(5):
+        acc = np.zeros_like(null_field)
+        np.add.at(acc, adj_dst, null_field[adj_src])
+        null_field = 0.5 * null_field + 0.5 * (acc / deg_hex[:, None])
+    data["hex"].x_null_smooth = torch.from_numpy(_standardize_matrix(null_field))
+
     # 9. Build human-readable per-hex graph context summary for the explorer UI
     n_hex = len(grid_wgs84)
     hex_transit_names: list[list[str]] = [[] for _ in range(n_hex)]
@@ -445,19 +505,30 @@ def build_hetero_graph(
     if np.any(barrier_mask):
         np.add.at(hex_barriers, h_u[barrier_mask], 1)
 
-    context_df = pd.DataFrame(
-        {
-            "node_idx": np.arange(n_hex, dtype=np.int64),
-            "transit_count": [len(x) for x in hex_transit_names],
-            "transit_names": [", ".join(x[:3]) for x in hex_transit_names],
-            "road_count": np.bincount(r_h, minlength=n_hex) if len(r_h) > 0 else np.zeros(n_hex, dtype=np.int64),
-            "road_names": [", ".join(x[:3]) for x in hex_road_names],
-            "water_count": np.bincount(w_h, minlength=n_hex) if len(w_h) > 0 else np.zeros(n_hex, dtype=np.int64),
-            "water_names": [", ".join(x[:3]) for x in hex_water_names],
-            "poi_hub_count": hex_poi_hubs,
-            "unbridged_water_barriers": hex_barriers,
-        }
-    )
+    context_cols = {
+        "node_idx": np.arange(n_hex, dtype=np.int64),
+        "transit_count": [len(x) for x in hex_transit_names],
+        "transit_names": [", ".join(x[:3]) for x in hex_transit_names],
+        "road_count": np.bincount(r_h, minlength=n_hex) if len(r_h) > 0 else np.zeros(n_hex, dtype=np.int64),
+        "road_names": [", ".join(x[:3]) for x in hex_road_names],
+        "water_count": np.bincount(w_h, minlength=n_hex) if len(w_h) > 0 else np.zeros(n_hex, dtype=np.int64),
+        "water_names": [", ".join(x[:3]) for x in hex_water_names],
+        "poi_hub_count": hex_poi_hubs,
+        "unbridged_water_barriers": hex_barriers,
+    }
+    if terrain_df is not None:
+        context_cols["elev_mean_m"] = terrain_df["elev_mean_m"].values
+        context_cols["slope_mean_deg"] = terrain_df["slope_mean_deg"].values
+        context_cols["tpi_macro_m"] = terrain_df["tpi_macro_m"].values
+    if hex_census_df is not None:
+        context_cols["median_income_k"] = np.expm1(hex_census_df["median_income_log"].values) / 1000.0
+        context_cols["building_age_yrs"] = hex_census_df["building_age_yrs"].values
+        context_cols["renter_share"] = hex_census_df["renter_share"].values
+        context_cols["transit_commute_share"] = hex_census_df["transit_commute_share"].values
+        context_cols["rowhouse_share"] = hex_census_df["rowhouse_share"].values
+        context_cols["primary_tract_hex_span"] = hex_census_df["primary_tract_hex_span"].values
+
+    context_df = pd.DataFrame(context_cols)
 
     graph_path = processed_dir / "hetero_graph.pt"
     context_path = processed_dir / "hex_graph_context.parquet"
@@ -468,6 +539,8 @@ def build_hetero_graph(
 
     meta = {
         "hex_feature_cols": hex_feat_cols,
+        "terrain_feature_cols": list(TERRAIN_FEATURE_COLS) if terrain_df is not None else [],
+        "census_feature_cols": list(CENSUS_FEATURE_COLS) if hex_census_df is not None else [],
         "node_counts": {nt: int(data[nt].num_nodes) for nt in data.node_types},
         "edge_counts": {
             "__".join(et): int(data[et].edge_index.shape[1]) for et in data.edge_types

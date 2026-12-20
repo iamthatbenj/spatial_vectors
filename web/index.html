@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Spatial Vectors — DC Metro HeteroGNN Explorer</title>
+  <title>Spatial Vectors — DC Metro Multi-Scale HeteroGNN Explorer</title>
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <link href="./style.css" rel="stylesheet" />
 </head>
@@ -18,27 +18,29 @@
   <!-- Left Controls Panel -->
   <aside class="panel panel-left">
     <div class="panel-header">
-      <h1>Spatial Vectors <span class="badge">HeteroGNN</span></h1>
+      <h1>Spatial Vectors <span class="badge">Multi-Scale GNN</span></h1>
       <p class="subtitle">
-        Washington, DC extended metro · H3 Res 8 + 5% halo · Click any hex to discover nuanced structural twins.
+        Washington, DC extended metro · OSM + Terrain DEM + Hierarchical Census Tracts · H3 Res 8 + 5% halo.
       </p>
     </div>
 
     <div class="panel-scroll">
       <div>
         <div class="section-label"><span>Embedding Model</span><span id="query-ms"></span></div>
-        <div class="segmented" id="model-toggle">
-          <button class="seg-btn active" data-model="hetero">HeteroGNN (3-hop)</button>
-          <button class="seg-btn" data-model="baseline">Tabular Baseline</button>
+        <div class="segmented cols-3" id="model-toggle">
+          <button class="seg-btn active" data-model="multimodal">Multi-Modal</button>
+          <button class="seg-btn" data-model="hetero">OSM GNN</button>
+          <button class="seg-btn" data-model="baseline">Tabular</button>
         </div>
       </div>
 
       <div>
         <div class="section-label"><span>Map View Mode</span></div>
-        <div class="segmented cols-3" id="mode-toggle">
+        <div class="segmented cols-4" id="mode-toggle">
           <button class="seg-btn active" data-mode="similarity">Similarity</button>
+          <button class="seg-btn" data-mode="influence">Influence</button>
           <button class="seg-btn" data-mode="clusters">Clusters</button>
-          <button class="seg-btn" data-mode="umap">UMAP RGB</button>
+          <button class="seg-btn" data-mode="umap">UMAP</button>
         </div>
       </div>
 
@@ -67,6 +69,26 @@
         </div>
       </div>
 
+      <div id="influence-controls" class="card" style="display:none; flex-direction:column; gap:8px;">
+        <div class="section-label" style="margin:0;"><span>Modality Influence &amp; Scale Lens</span></div>
+        <div class="pill-grid" id="influence-lens-pills">
+          <button class="pill-btn active" data-lens="g_terr">Terrain Gate</button>
+          <button class="pill-btn" data-lens="g_cen">Census Gate</button>
+          <button class="pill-btn" data-lens="sh_terr">Terrain Twin Shift</button>
+          <button class="pill-btn" data-lens="sh_cen">Census Twin Shift</button>
+          <button class="pill-btn" data-lens="tr_span">Tract Scale (Hexes)</button>
+        </div>
+        <div class="hint" id="influence-lens-desc"></div>
+        <div>
+          <div class="legend-bar" id="influence-legend-bar"></div>
+          <div class="legend-labels">
+            <span id="inf-leg-lo">Low</span>
+            <span id="inf-leg-mid">Mid</span>
+            <span id="inf-leg-hi">High</span>
+          </div>
+        </div>
+      </div>
+
       <div id="cluster-legend-card" class="card" style="display:none;">
         <div class="section-label">
           <span>Semantic Archetypes (K-Means)</span>
@@ -80,8 +102,13 @@
         <div id="landmark-pills" class="pill-grid"></div>
       </div>
 
+      <div class="card" id="hypotheses-card" style="display:none;">
+        <div class="section-label"><span>Discovered Modality Hypotheses &amp; Scale</span></div>
+        <div id="hypotheses-body" style="display:flex; flex-direction:column; gap:6px;"></div>
+      </div>
+
       <div class="card">
-        <div class="section-label"><span>Evaluation: HeteroGNN vs Baseline</span></div>
+        <div class="section-label"><span>Evaluation: GNN vs Baseline</span></div>
         <div id="eval-stats" class="stats-grid"></div>
         <div id="graph-stats" class="hint" style="margin-top:8px;"></div>
       </div>
@@ -96,6 +123,23 @@
     </div>
 
     <div class="panel-scroll">
+      <div class="card" id="gate-card" style="display:none;">
+        <div class="section-label" style="margin:0 0 2px;">
+          <span>Embedding Mix (Learned Gate)</span>
+        </div>
+        <div class="hint" style="font-size:11px;">How much each stream shapes this hex's 64-D vector</div>
+        <div class="gate-bar" id="gate-bar"></div>
+        <div class="gate-pills" id="gate-pills"></div>
+
+        <hr class="gate-divider" />
+
+        <div class="section-label" style="margin:0 0 2px;">
+          <span>Twin Turnover vs. OSM-Only</span>
+        </div>
+        <div class="hint" style="font-size:11px;">Share of Top-15 distant twins replaced when added</div>
+        <div class="shift-rows" id="shift-rows"></div>
+      </div>
+
       <div class="card" id="compare-card">
         <div class="section-label">
           <span>Feature &amp; Context Breakdown</span>
