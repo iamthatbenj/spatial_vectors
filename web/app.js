@@ -1,4 +1,4 @@
-/* Spatial Vectors — Zero-build MapLibre GL interactive explorer */
+/* Spatial Vectors — Zero-build MapLibre GL interactive explorer (Multi-Scale + Modality Influence) */
 
 const CLUSTER_PALETTE = [
   "#38bdf8", "#34d399", "#fbbf24", "#f472b6", "#a78bfa",
@@ -6,13 +6,52 @@ const CLUSTER_PALETTE = [
   "#e879f9", "#facc15"
 ];
 
+const INFLUENCE_LENSES = {
+  g_terr: {
+    label: "Terrain Gate",
+    desc: "Learned per-hex attention weight on physical topography (elevation, slope, TPI). Peaks along the Fall Line, Potomac Gorge, and steep valleys.",
+    lo: "0%", mid: "25%", hi: "50%+",
+    palette: [[18, 25, 42], [120, 53, 15], [217, 119, 6], [253, 224, 71]],
+    fmt: (v) => `${(v * 100).toFixed(1)}%`,
+  },
+  g_cen: {
+    label: "Census Gate",
+    desc: "Learned per-hex attention weight on hierarchical Census ACS tract nodes (income, housing age, tenure, commute mode).",
+    lo: "0%", mid: "25%", hi: "50%+",
+    palette: [[18, 25, 42], [88, 28, 135], [168, 85, 247], [244, 114, 182]],
+    fmt: (v) => `${(v * 100).toFixed(1)}%`,
+  },
+  sh_terr: {
+    label: "Terrain Twin Shift",
+    desc: "Distant Top-15 Jaccard twin turnover (0 = unchanged, 1 = completely new twins) when Terrain is added to OSM.",
+    lo: "0.0", mid: "0.5", hi: "1.0",
+    palette: [[15, 23, 42], [14, 116, 144], [245, 158, 11], [244, 63, 94]],
+    fmt: (v) => v.toFixed(2),
+  },
+  sh_cen: {
+    label: "Census Twin Shift",
+    desc: "Distant Top-15 Jaccard twin turnover when Hierarchical Census Tracts are added to OSM.",
+    lo: "0.0", mid: "0.5", hi: "1.0",
+    palette: [[15, 23, 42], [67, 56, 202], [192, 132, 252], [251, 113, 133]],
+    fmt: (v) => v.toFixed(2),
+  },
+  tr_span: {
+    label: "Tract Scale (Hexes/Tract)",
+    desc: "Multi-scale mismatch: number of H3 Res 8 cells sharing the same Census Tract (1–2 downtown vs. 20–190 in rural fringe).",
+    lo: "1 hex", mid: "15 hexes", hi: "80+ hexes",
+    palette: [[15, 23, 42], [3, 105, 161], [16, 185, 129], [250, 204, 21]],
+    fmt: (v) => `${Math.round(v)} hexes`,
+  },
+};
+
 const state = {
   geojson: null,
   bundle: null,
-  embeddings: { hetero: null, baseline: null }, // Flat Float32Array [count * dim]
+  embeddings: { multimodal: null, hetero: null, baseline: null },
   dim: 64,
-  model: "hetero",      // "hetero" | "baseline"
-  mode: "similarity",   // "similarity" | "clusters" | "umap"
+  model: "multimodal",  // "multimodal" | "hetero" | "baseline"
+  mode: "similarity",   // "similarity" | "influence" | "clusters" | "umap"
+  influenceLens: "g_terr",
   selectedIdx: null,
   compareIdx: null,
   minDistKm: 2.0,
@@ -42,9 +81,7 @@ function decodeInt16Embeddings(buffer) {
   const i16 = new Int16Array(buffer);
   const f32 = new Float32Array(i16.length);
   const inv = 1.0 / 32767.0;
-  for (let i = 0; i < i16.length; i++) {
-    f32[i] = i16[i] * inv;
-  }
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] * inv;
   return f32;
 }
 
@@ -52,9 +89,7 @@ function dotPair(flatEmb, idxA, idxB, dim) {
   const offA = idxA * dim;
   const offB = idxB * dim;
   let s = 0.0;
-  for (let k = 0; k < dim; k++) {
-    s += flatEmb[offA + k] * flatEmb[offB + k];
-  }
+  for (let k = 0; k < dim; k++) s += flatEmb[offA + k] * flatEmb[offB + k];
   return s;
 }
 
@@ -67,16 +102,26 @@ function computeAllSimilarities(queryIdx, modelKey) {
   for (let i = 0; i < n; i++) {
     const off = i * dim;
     let s = 0.0;
-    for (let k = 0; k < dim; k++) {
-      s += emb[qOff + k] * emb[off + k];
-    }
+    for (let k = 0; k < dim; k++) s += emb[qOff + k] * emb[off + k];
     sims[i] = s;
   }
   return sims;
 }
 
+function rampColor(t, palette) {
+  const clamped = Math.max(0, Math.min(1, t));
+  const scaled = clamped * (palette.length - 1);
+  const i0 = Math.min(palette.length - 2, Math.floor(scaled));
+  const f = scaled - i0;
+  const c0 = palette[i0];
+  const c1 = palette[i0 + 1];
+  const r = Math.round(c0[0] + f * (c1[0] - c0[0]));
+  const g = Math.round(c0[1] + f * (c1[1] - c0[1]));
+  const b = Math.round(c0[2] + f * (c1[2] - c0[2]));
+  return `rgb(${r},${g},${b})`;
+}
+
 function simToColor(sim) {
-  // Smooth multi-stop ramp: -0.4 (slate/indigo) -> 0.2 (cyan-blue) -> 0.7 (emerald) -> 0.98 (warm gold)
   const t = Math.max(0, Math.min(1, (sim + 0.35) / 1.35));
   const stops = [
     [0.0, [24, 34, 52]],
@@ -91,10 +136,7 @@ function simToColor(sim) {
     const [t1, c1] = stops[i + 1];
     if (t >= t0 && t <= t1) {
       const f = (t - t0) / (t1 - t0);
-      const r = Math.round(c0[0] + f * (c1[0] - c0[0]));
-      const g = Math.round(c0[1] + f * (c1[1] - c0[1]));
-      const b = Math.round(c0[2] + f * (c1[2] - c0[2]));
-      return `rgb(${r},${g},${b})`;
+      return `rgb(${Math.round(c0[0] + f * (c1[0] - c0[0]))},${Math.round(c0[1] + f * (c1[1] - c0[1]))},${Math.round(c0[2] + f * (c1[2] - c0[2]))})`;
     }
   }
   return "rgb(253,224,71)";
@@ -108,44 +150,89 @@ function describeHexShort(props) {
   else if (props.wt_nm) parts.push(props.wt_nm.split(",")[0]);
   else if (props.rd_nm) parts.push(props.rd_nm.split(",")[0]);
 
-  const cl = state.bundle.clusters[props.cl_h];
+  const clId = props.cl_m !== undefined ? props.cl_m : props.cl_h;
+  const cl = state.bundle.clusters[clId];
   const archetype = cl ? cl.label.replace(/^C\d+:\s*/, "") : `Hex #${props.idx}`;
   return parts.length ? `${parts[0]} · ${archetype}` : archetype;
 }
 
+function renderHypothesesCard() {
+  const mr = state.bundle.multimodal_report;
+  const card = document.getElementById("hypotheses-card");
+  const body = document.getElementById("hypotheses-body");
+  if (!mr || !mr.hypotheses) {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "block";
+  const ht = mr.hypotheses.terrain;
+  const hc = mr.hypotheses.census;
+  const hn = mr.hypotheses.null_control;
+  const sc = mr.scale_comparison;
+
+  body.innerHTML = `
+    <div class="hyp-row">
+      <strong>Terrain (DEM)</strong><span class="hyp-tag warn">Gate ${(ht.mean_learned_gate * 100).toFixed(0)}%</span><br/>
+      ${ht.inferred_role}<br/>
+      <span style="color:var(--muted);">Block-CV R²: OSM→Terr ${ht.r2_predicted_from_osm.toFixed(2)} · Terr→OSM ${ht.r2_predicting_osm.toFixed(2)} · Twin shift ${ht.mean_distant_twin_shift.toFixed(2)}</span>
+    </div>
+    <div class="hyp-row">
+      <strong>Census ACS (Tracts)</strong><span class="hyp-tag">Gate ${(hc.mean_learned_gate * 100).toFixed(0)}%</span><br/>
+      ${hc.inferred_role}<br/>
+      <span style="color:var(--muted);">Block-CV R²: OSM→Cen ${hc.r2_predicted_from_osm.toFixed(2)} · Cen→OSM ${hc.r2_predicting_osm.toFixed(2)} · Twin shift ${hc.mean_distant_twin_shift.toFixed(2)}</span>
+    </div>
+    <div class="hyp-row">
+      <strong>Null Control (Smooth Noise)</strong><span class="hyp-tag muted">Gate ${(hn.mean_learned_gate_in_control_run * 100).toFixed(0)}%</span><br/>
+      ${hn.inferred_role} · <span style="color:var(--muted);">Block-CV R² ${hn.r2_predicting_osm.toFixed(2)}</span>
+    </div>
+    <div class="hyp-row">
+      <strong>Scale Test (Tract Nodes vs Naive Flat)</strong><br/>
+      <span style="color:var(--muted);">Coarse-tract within-cos: Hier <b>${sc.hierarchical_within_coarse_tract_cos.toFixed(3)}</b> vs Naive <b>${sc.naive_flat_within_coarse_tract_cos.toFixed(3)}</b> (OSM-only ${sc.osm_only_within_coarse_tract_cos.toFixed(3)})<br/>
+      Distant twin %ile: Hier <b>${sc.hierarchical_distant_twin_pct.toFixed(1)}%</b> vs Naive <b>${sc.naive_flat_distant_twin_pct.toFixed(1)}%</b></span>
+    </div>
+  `;
+}
+
 function renderEvalAndGraphStats() {
   const ev = state.bundle.evaluation;
+  const mr = state.bundle.multimodal_report;
   const gm = state.bundle.graph_meta;
   const el = document.getElementById("eval-stats");
-  if (ev && ev.hetero_gnn && ev.tabular_baseline) {
-    const h = ev.hetero_gnn;
-    const b = ev.tabular_baseline;
+
+  const primaryEval =
+    mr && mr.variants && mr.variants.full_multimodal
+      ? mr.variants.full_multimodal.evaluation
+      : ev && ev.hetero_gnn;
+  const baseEval = ev && ev.tabular_baseline;
+
+  if (primaryEval && baseEval) {
     el.innerHTML = `
       <div class="stat-box">
         <div class="k">Probe Contrast Gap</div>
-        <div class="v good">${h.contrast_gap.toFixed(3)} <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${b.contrast_gap.toFixed(3)}</span></div>
+        <div class="v good">${primaryEval.contrast_gap.toFixed(3)} <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${baseEval.contrast_gap.toFixed(3)}</span></div>
       </div>
       <div class="stat-box">
         <div class="k">Distant Twin %ile</div>
-        <div class="v good">${h.mean_distant_twin_percentile.toFixed(1)}% <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${b.mean_distant_twin_percentile.toFixed(1)}%</span></div>
+        <div class="v good">${primaryEval.mean_distant_twin_percentile.toFixed(1)}% <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${baseEval.mean_distant_twin_percentile.toFixed(1)}%</span></div>
       </div>
       <div class="stat-box">
-        <div class="k">Effective Rank / ${h.max_rank}</div>
-        <div class="v">${h.effective_rank.toFixed(1)} <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${b.effective_rank.toFixed(1)}</span></div>
+        <div class="k">Effective Rank / ${primaryEval.max_rank}</div>
+        <div class="v">${primaryEval.effective_rank.toFixed(1)} <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${baseEval.effective_rank.toFixed(1)}</span></div>
       </div>
       <div class="stat-box">
         <div class="k">Dist–Sim Spearman</div>
-        <div class="v">${h.dist_sim_spearman.toFixed(2)} <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${b.dist_sim_spearman.toFixed(2)}</span></div>
+        <div class="v">${primaryEval.dist_sim_spearman.toFixed(2)} <span style="font-size:11px;color:var(--muted);font-weight:500;">vs ${baseEval.dist_sim_spearman.toFixed(2)}</span></div>
       </div>
     `;
   }
   if (gm) {
     const nc = gm.node_counts;
     const totalEdges = Object.values(gm.edge_counts || {}).reduce((a, b) => a + b, 0);
+    const tractTxt = nc.tract ? `, ${nc.tract} tracts` : "";
     document.getElementById("graph-stats").textContent =
-      `Graph: ${gm.core_hex_count.toLocaleString()} core hexes (+${gm.halo_hex_count} 3-ring halo), ` +
-      `${nc.transit} transit, ${nc.road} road, ${nc.water} water, ${nc.poi} POI hubs · ` +
-      `${totalEdges.toLocaleString()} edges (${gm.unbridged_barrier_edges} river barriers).`;
+      `Graph: ${gm.core_hex_count.toLocaleString()} core hexes (+${gm.halo_hex_count} halo), ` +
+      `${nc.transit} transit, ${nc.road} road, ${nc.water} water, ${nc.poi} POI${tractTxt} · ` +
+      `${totalEdges.toLocaleString()} edges.`;
   }
 }
 
@@ -179,9 +266,7 @@ function renderLandmarkPills() {
     btn.className = "pill-btn" + (state.selectedIdx === lm.idx ? " active" : "");
     btn.textContent = lm.name.split(" (")[0];
     btn.title = lm.description;
-    btn.addEventListener("click", () => {
-      selectHex(lm.idx, true);
-    });
+    btn.addEventListener("click", () => selectHex(lm.idx, true));
     container.appendChild(btn);
   });
 }
@@ -192,18 +277,65 @@ function renderComparisonPanel() {
   const propsB = state.compareIdx !== null ? state.geojson.features[state.compareIdx].properties : null;
 
   const lmA = state.landmarkByIdx.get(propsA.idx);
-  const clA = state.bundle.clusters[propsA.cl_h];
+  const clIdA = propsA.cl_m !== undefined ? propsA.cl_m : propsA.cl_h;
+  const clA = state.bundle.clusters[clIdA];
   document.getElementById("selected-title").textContent = lmA ? lmA.name : `H3 ${propsA.h3}`;
   document.getElementById("selected-subtitle").textContent =
     (lmA ? `${lmA.description} · ` : "") + `${clA ? clA.label : ""} (${propsA.lat.toFixed(4)}, ${propsA.lon.toFixed(4)})`;
 
+  // Per-hex learned gate & twin turnover card
+  const gateCard = document.getElementById("gate-card");
+  if (propsA.g_osm !== undefined) {
+    gateCard.style.display = "block";
+    const pOsm = (propsA.g_osm * 100).toFixed(1);
+    const pTerr = (propsA.g_terr * 100).toFixed(1);
+    const pCen = (propsA.g_cen * 100).toFixed(1);
+    document.getElementById("gate-bar").innerHTML = `
+      <div class="gate-seg-osm" style="width:${pOsm}%" title="OSM ${pOsm}%"></div>
+      <div class="gate-seg-terr" style="width:${pTerr}%" title="Terrain ${pTerr}%"></div>
+      <div class="gate-seg-cen" style="width:${pCen}%" title="Census ${pCen}%"></div>
+    `;
+    document.getElementById("gate-pills").innerHTML = `
+      <div class="gate-pill">
+        <span class="gate-pill-name"><span class="legend-dot gate-seg-osm" style="margin:0;"></span>OSM</span>
+        <span class="gate-pill-val">${pOsm}%</span>
+      </div>
+      <div class="gate-pill">
+        <span class="gate-pill-name"><span class="legend-dot gate-seg-terr" style="margin:0;"></span>Terrain</span>
+        <span class="gate-pill-val">${pTerr}%</span>
+      </div>
+      <div class="gate-pill">
+        <span class="gate-pill-name"><span class="legend-dot gate-seg-cen" style="margin:0;"></span>Census</span>
+        <span class="gate-pill-val">${pCen}%</span>
+      </div>
+    `;
+    const shTerr = Math.max(0, Math.min(1, propsA.sh_terr || 0));
+    const shCen = Math.max(0, Math.min(1, propsA.sh_cen || 0));
+    document.getElementById("shift-rows").innerHTML = `
+      <div class="shift-row" title="Jaccard distance: ${shTerr.toFixed(3)}">
+        <span class="shift-label">+ Terrain</span>
+        <div class="bar-track"><div class="bar-fill terr" style="width:${(shTerr * 100).toFixed(1)}%"></div></div>
+        <span class="shift-val">${Math.round(shTerr * 100)}% changed</span>
+      </div>
+      <div class="shift-row" title="Jaccard distance: ${shCen.toFixed(3)}">
+        <span class="shift-label">+ Census</span>
+        <div class="bar-track"><div class="bar-fill cen" style="width:${(shCen * 100).toFixed(1)}%"></div></div>
+        <span class="shift-val">${Math.round(shCen * 100)}% changed</span>
+      </div>
+    `;
+  } else {
+    gateCard.style.display = "none";
+  }
+
   const badge = document.getElementById("compare-score-badge");
   const legB = document.getElementById("compare-legend-b");
   if (propsB) {
-    const cosH = dotPair(state.embeddings.hetero, propsA.idx, propsB.idx, state.dim);
-    const cosB = dotPair(state.embeddings.baseline, propsA.idx, propsB.idx, state.dim);
+    const activeEmb = state.embeddings[state.model];
+    const cosAct = dotPair(activeEmb, propsA.idx, propsB.idx, state.dim);
+    const cosBase = dotPair(state.embeddings.baseline, propsA.idx, propsB.idx, state.dim);
     const dist = haversineKm(propsA.lat, propsA.lon, propsB.lat, propsB.lon);
-    badge.textContent = `GNN ${cosH.toFixed(3)} · Base ${cosB.toFixed(3)} (${dist.toFixed(1)} km)`;
+    const tag = state.model === "multimodal" ? "MM" : state.model === "hetero" ? "OSM" : "Base";
+    badge.textContent = `${tag} ${cosAct.toFixed(3)} · Tab ${cosBase.toFixed(3)} (${dist.toFixed(1)} km)`;
     legB.style.display = "inline";
     document.getElementById("compare-b-name").textContent = describeHexShort(propsB);
   } else {
@@ -214,23 +346,34 @@ function renderComparisonPanel() {
   const metrics = [
     { label: "Residential", key: "lu_res", max: 1.0, fmt: (v) => `${Math.round(v * 100)}%` },
     { label: "Comm / Retail", key: "lu_com", max: 0.6, fmt: (v) => `${Math.round(v * 100)}%` },
-    { label: "Park / Rec", key: "lu_prk", max: 0.7, fmt: (v) => `${Math.round(v * 100)}%` },
-    { label: "Forest / Wood", key: "lu_for", max: 0.8, fmt: (v) => `${Math.round(v * 100)}%` },
+    { label: "Park / Forest", key: "_green", max: 1.0, fmt: (v) => `${Math.round(v * 100)}%`, get: (p) => Math.min(1, (p.lu_prk || 0) + (p.lu_for || 0)) },
     { label: "Farmland / Ag", key: "lu_frm", max: 0.8, fmt: (v) => `${Math.round(v * 100)}%` },
-    { label: "Water Cover", key: "lu_wat", max: 0.6, fmt: (v) => `${Math.round(v * 100)}%` },
     { label: "Bldg Footprint", key: "bldg_r", max: 0.4, fmt: (v) => `${(v * 100).toFixed(1)}%` },
-    { label: "Walkable Ratio", key: "rd_wlk", max: 1.0, fmt: (v) => `${Math.round(v * 100)}%` },
     { label: "POI Density", key: "poi_d", max: 120, fmt: (v) => `${Math.round(v)}/km²` },
   ];
+  if (propsA.elev !== undefined) {
+    metrics.push(
+      { label: "Elevation", key: "elev", max: 180, fmt: (v) => `${Math.round(v)} m` },
+      { label: "Terrain Slope", key: "slope", max: 10, fmt: (v) => `${v.toFixed(1)}°` }
+    );
+  }
+  if (propsA.inc_k !== undefined) {
+    metrics.push(
+      { label: "Median Income", key: "inc_k", max: 250, fmt: (v) => `$${Math.round(v)}k` },
+      { label: "Housing Age", key: "age", max: 90, fmt: (v) => `${Math.round(v)} yrs` },
+      { label: "Renter Share", key: "rent", max: 1.0, fmt: (v) => `${Math.round(v * 100)}%` },
+      { label: "Transit Comm.", key: "tr_com", max: 0.6, fmt: (v) => `${Math.round(v * 100)}%` }
+    );
+  }
 
   const barsEl = document.getElementById("feature-bars");
   barsEl.innerHTML = metrics
     .map((m) => {
-      const vA = propsA[m.key] || 0;
-      const pctA = Math.min(100, (vA / m.max) * 100);
+      const vA = m.get ? m.get(propsA) : (propsA[m.key] || 0);
+      const pctA = Math.min(100, Math.max(0, (vA / m.max) * 100));
       if (propsB) {
-        const vB = propsB[m.key] || 0;
-        const pctB = Math.min(100, (vB / m.max) * 100);
+        const vB = m.get ? m.get(propsB) : (propsB[m.key] || 0);
+        const pctB = Math.min(100, Math.max(0, (vB / m.max) * 100));
         return `
           <div class="bar-row compare">
             <div class="bar-label">${m.label}</div>
@@ -256,7 +399,8 @@ function renderComparisonPanel() {
   if (propsA.n_tr > 0) chips.push(`<strong>Transit (${propsA.n_tr})</strong> ${propsA.tr_nm || "Station"}`);
   if (propsA.n_rd > 0) chips.push(`<strong>Roads (${propsA.n_rd})</strong> ${propsA.rd_nm || "Corridors"}`);
   if (propsA.n_wt > 0) chips.push(`<strong>Water (${propsA.n_wt})</strong> ${propsA.wt_nm || "Waterway"}`);
-  if (propsA.n_poi > 0) chips.push(`<strong>POI Hubs</strong> ${propsA.n_poi}`);
+  if (propsA.tr_span !== undefined) chips.push(`<strong>Tract Span</strong> ${propsA.tr_span} hexes`);
+  if (propsA.tpi !== undefined) chips.push(`<strong>TPI</strong> ${propsA.tpi > 0 ? "+" : ""}${propsA.tpi.toFixed(0)} m`);
   if (propsA.n_bar > 0) chips.push(`<strong>River Barriers</strong> ${propsA.n_bar}`);
   if (chips.length === 0) chips.push(`<strong>Context</strong> Low-density rural / open hex`);
 
@@ -268,18 +412,17 @@ function renderComparisonPanel() {
 function renderMatchLists() {
   const topEl = document.getElementById("top-matches");
   const botEl = document.getElementById("bottom-matches");
-  document.getElementById("matches-subtitle").textContent =
-    `≥ ${state.minDistKm.toFixed(1)} km · ${state.model === "hetero" ? "HeteroGNN" : "Baseline"}`;
+  const mLabel = state.model === "multimodal" ? "Multi-Modal" : state.model === "hetero" ? "OSM GNN" : "Tabular";
+  document.getElementById("matches-subtitle").textContent = `≥ ${state.minDistKm.toFixed(1)} km · ${mLabel}`;
 
   const renderItem = (item, rank, isDissim) => {
     const props = state.geojson.features[item.idx].properties;
     const isCmp = state.compareIdx === item.idx;
     const title = describeHexShort(props);
     const subParts = [];
-    if (props.tr_nm) subParts.push(`Metro: ${props.tr_nm.split(",")[0]}`);
-    if (props.wt_nm) subParts.push(props.wt_nm.split(",")[0]);
+    if (props.inc_k !== undefined) subParts.push(`$${Math.round(props.inc_k)}k · ${Math.round(props.age)}yr`);
+    if (props.elev !== undefined) subParts.push(`${Math.round(props.elev)}m`);
     subParts.push(`Bldg ${(props.bldg_r * 100).toFixed(1)}%`);
-    subParts.push(`POI ${Math.round(props.poi_d)}/km²`);
 
     const div = document.createElement("div");
     div.className = "match-item" + (isCmp ? " selected" : "");
@@ -316,36 +459,42 @@ function updateOverlayHighlights() {
   const feats = [];
   if (state.selectedIdx !== null) {
     const f = state.geojson.features[state.selectedIdx];
-    feats.push({ ...f, properties: { ...f.properties, hl_role: "selected", rank_label: "★" } });
+    feats.push({ ...f, properties: { ...f.properties, hl_role: "selected" } });
   }
   if (state.mode === "similarity") {
-    state.lastTopK.forEach((item, i) => {
+    state.lastTopK.forEach((item) => {
       const f = state.geojson.features[item.idx];
       feats.push({
         ...f,
-        properties: {
-          ...f.properties,
-          hl_role: item.idx === state.compareIdx ? "compare" : "topk",
-          rank_label: `${i + 1}`,
-        },
+        properties: { ...f.properties, hl_role: item.idx === state.compareIdx ? "compare" : "topk" },
       });
     });
-    if (
-      state.compareIdx !== null &&
-      !state.lastTopK.some((x) => x.idx === state.compareIdx)
-    ) {
+    if (state.compareIdx !== null && !state.lastTopK.some((x) => x.idx === state.compareIdx)) {
       const f = state.geojson.features[state.compareIdx];
-      feats.push({ ...f, properties: { ...f.properties, hl_role: "compare", rank_label: "≠" } });
+      feats.push({ ...f, properties: { ...f.properties, hl_role: "compare" } });
     }
   }
   state.map.getSource("highlights").setData({ type: "FeatureCollection", features: feats });
+}
+
+function updateInfluenceLegendUI() {
+  const cfg = INFLUENCE_LENSES[state.influenceLens];
+  document.getElementById("influence-lens-desc").textContent = cfg.desc;
+  document.getElementById("inf-leg-lo").textContent = cfg.lo;
+  document.getElementById("inf-leg-mid").textContent = cfg.mid;
+  document.getElementById("inf-leg-hi").textContent = cfg.hi;
+  const gradStops = cfg.palette
+    .map((c, idx) => `rgb(${c[0]},${c[1]},${c[2]}) ${Math.round((idx / (cfg.palette.length - 1)) * 100)}%`)
+    .join(", ");
+  document.getElementById("influence-legend-bar").style.background = `linear-gradient(90deg, ${gradStops})`;
 }
 
 function updateMapStyling() {
   if (!state.map || !state.map.getSource("hexes")) return;
   const features = state.geojson.features;
 
-  if (state.mode === "similarity" && state.selectedIdx !== null) {
+  // Always update rankings for the active model so the right panel stays live in every mode
+  if (state.selectedIdx !== null) {
     const t0 = performance.now();
     const sims = computeAllSimilarities(state.selectedIdx, state.model);
     const elapsed = performance.now() - t0;
@@ -354,58 +503,59 @@ function updateMapStyling() {
 
     const qLat = state.lats[state.selectedIdx];
     const qLon = state.lons[state.selectedIdx];
-
     const candidates = [];
     for (let i = 0; i < features.length; i++) {
-      const sim = sims[i];
-      features[i].properties._color = simToColor(sim);
-      features[i].properties._opacity = i === state.selectedIdx ? 0.85 : 0.62;
       if (i === state.selectedIdx) continue;
       const dist = haversineKm(qLat, qLon, state.lats[i], state.lons[i]);
-      if (dist >= state.minDistKm) {
-        candidates.push({ idx: i, sim, dist });
-      }
+      if (dist >= state.minDistKm) candidates.push({ idx: i, sim: sims[i], dist });
     }
     candidates.sort((a, b) => b.sim - a.sim);
     state.lastTopK = candidates.slice(0, state.topK);
     state.lastBottom = candidates.slice(-5).reverse();
-
-    if (
-      state.compareIdx === null ||
-      state.compareIdx === state.selectedIdx
-    ) {
+    if (state.compareIdx === null || state.compareIdx === state.selectedIdx) {
       state.compareIdx = state.lastTopK.length > 0 ? state.lastTopK[0].idx : null;
     }
-
-    state.map.getSource("hexes").setData(state.geojson);
     renderComparisonPanel();
     renderMatchLists();
-    updateOverlayHighlights();
-    return;
   }
 
-  if (state.mode === "clusters") {
-    const clKey = state.model === "hetero" ? "cl_h" : "cl_b";
+  if (state.mode === "similarity" && state.lastSims) {
     for (let i = 0; i < features.length; i++) {
-      const cid = features[i].properties[clKey];
+      features[i].properties._color = simToColor(state.lastSims[i]);
+      features[i].properties._opacity = i === state.selectedIdx ? 0.88 : 0.62;
+    }
+  } else if (state.mode === "influence") {
+    const lens = state.influenceLens;
+    const cfg = INFLUENCE_LENSES[lens];
+    const vals = features.map((f) => f.properties[lens] || 0);
+    const sorted = [...vals].sort((a, b) => a - b);
+    const lo = lens === "tr_span" ? 1 : sorted[Math.floor(sorted.length * 0.03)];
+    const hi = lens === "tr_span" ? Math.log1p(90) : Math.max(lo + 1e-4, sorted[Math.floor(sorted.length * 0.97)]);
+
+    for (let i = 0; i < features.length; i++) {
+      const raw = vals[i];
+      const norm = lens === "tr_span" ? Math.log1p(raw) / hi : (raw - lo) / (hi - lo);
+      features[i].properties._color = rampColor(norm, cfg.palette);
+      features[i].properties._opacity = 0.72;
+    }
+    updateInfluenceLegendUI();
+  } else if (state.mode === "clusters") {
+    const clKey = state.model === "multimodal" ? "cl_m" : state.model === "hetero" ? "cl_h" : "cl_b";
+    for (let i = 0; i < features.length; i++) {
+      const cid = features[i].properties[clKey] ?? features[i].properties.cl_h;
       features[i].properties._color = CLUSTER_PALETTE[cid % CLUSTER_PALETTE.length];
-      features[i].properties._opacity =
-        state.filterCluster === null || state.filterCluster === cid ? 0.74 : 0.08;
+      features[i].properties._opacity = state.filterCluster === null || state.filterCluster === cid ? 0.72 : 0.08;
     }
-    state.map.getSource("hexes").setData(state.geojson);
-    updateOverlayHighlights();
-    return;
+  } else if (state.mode === "umap") {
+    const rgbKey = state.model === "multimodal" ? "rgb_m" : state.model === "hetero" ? "rgb_h" : "rgb_b";
+    for (let i = 0; i < features.length; i++) {
+      features[i].properties._color = features[i].properties[rgbKey] || features[i].properties.rgb_h;
+      features[i].properties._opacity = 0.76;
+    }
   }
 
-  if (state.mode === "umap") {
-    const rgbKey = state.model === "hetero" ? "rgb_h" : "rgb_b";
-    for (let i = 0; i < features.length; i++) {
-      features[i].properties._color = features[i].properties[rgbKey];
-      features[i].properties._opacity = 0.78;
-    }
-    state.map.getSource("hexes").setData(state.geojson);
-    updateOverlayHighlights();
-  }
+  state.map.getSource("hexes").setData(state.geojson);
+  updateOverlayHighlights();
 }
 
 function selectHex(idx, fly = false) {
@@ -422,6 +572,7 @@ function selectHex(idx, fly = false) {
 function setupControls() {
   document.querySelectorAll("#model-toggle .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (btn.dataset.model === "multimodal" && !state.embeddings.multimodal) return;
       state.model = btn.dataset.model;
       document.querySelectorAll("#model-toggle .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
       updateMapStyling();
@@ -433,7 +584,16 @@ function setupControls() {
       state.mode = btn.dataset.mode;
       document.querySelectorAll("#mode-toggle .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
       document.getElementById("similarity-controls").style.display = state.mode === "similarity" ? "flex" : "none";
+      document.getElementById("influence-controls").style.display = state.mode === "influence" ? "flex" : "none";
       document.getElementById("cluster-legend-card").style.display = state.mode === "clusters" ? "block" : "none";
+      updateMapStyling();
+    });
+  });
+
+  document.querySelectorAll("#influence-lens-pills .pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.influenceLens = btn.dataset.lens;
+      document.querySelectorAll("#influence-lens-pills .pill-btn").forEach((b) => b.classList.toggle("active", b === btn));
       updateMapStyling();
     });
   });
@@ -463,17 +623,17 @@ async function init() {
   const statusEl = document.getElementById("loading-status");
   try {
     statusEl.textContent = "Loading hex geometry and compact binary embeddings…";
-    const urls = [
+    const baseUrls = [
       "./data/hexes.geojson",
       "./data/metadata.json",
       "./data/embeddings_hetero.bin",
       "./data/embeddings_baseline.bin",
     ];
     const [geoRes, metaRes, heteroBinRes, baseBinRes] = await Promise.all(
-      urls.map((u) => fetch(u, { credentials: "same-origin" }))
+      baseUrls.map((u) => fetch(u, { credentials: "same-origin" }))
     );
     const failed = [geoRes, metaRes, heteroBinRes, baseBinRes]
-      .map((r, i) => (r.ok ? null : `${urls[i]} (HTTP ${r.status})`))
+      .map((r, i) => (r.ok ? null : `${baseUrls[i]} (HTTP ${r.status})`))
       .filter(Boolean);
     if (failed.length > 0) {
       throw new Error(`Failed to load web data assets: ${failed.join(", ")}`);
@@ -490,6 +650,19 @@ async function init() {
     state.embeddings.hetero = decodeInt16Embeddings(heteroBuf);
     state.embeddings.baseline = decodeInt16Embeddings(baseBuf);
 
+    if (meta.has_multimodal) {
+      const mmRes = await fetch("./data/embeddings_multimodal.bin", { credentials: "same-origin" });
+      if (mmRes.ok) {
+        state.embeddings.multimodal = decodeInt16Embeddings(await mmRes.arrayBuffer());
+      }
+    }
+    if (!state.embeddings.multimodal) {
+      state.model = "hetero";
+      document.querySelectorAll("#model-toggle .seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.model === "hetero");
+      });
+    }
+
     const n = state.geojson.features.length;
     state.lats = new Float32Array(n);
     state.lons = new Float32Array(n);
@@ -497,12 +670,13 @@ async function init() {
       const p = state.geojson.features[i].properties;
       state.lats[i] = p.lat;
       state.lons[i] = p.lon;
-      p._color = p.rgb_h;
-      p._opacity = 0.72;
+      p._color = p.rgb_m || p.rgb_h;
+      p._opacity = 0.65;
     }
 
     state.bundle.landmarks.forEach((lm) => state.landmarkByIdx.set(lm.idx, lm));
 
+    renderHypothesesCard();
     renderEvalAndGraphStats();
     renderClusterLegend();
     setupControls();
@@ -517,10 +691,7 @@ async function init() {
     state.map = map;
 
     map.on("load", () => {
-      // Place H3 fill/outline beneath basemap symbol labels so city/road/river names stay legible
-      const firstSymbolLayer = map
-        .getStyle()
-        .layers.find((layer) => layer.type === "symbol");
+      const firstSymbolLayer = map.getStyle().layers.find((layer) => layer.type === "symbol");
       const beforeLabelsId = firstSymbolLayer ? firstSymbolLayer.id : undefined;
 
       map.addSource("hexes", { type: "geojson", data: state.geojson });
@@ -529,10 +700,7 @@ async function init() {
           id: "hex-fill",
           type: "fill",
           source: "hexes",
-          paint: {
-            "fill-color": ["get", "_color"],
-            "fill-opacity": ["get", "_opacity"],
-          },
+          paint: { "fill-color": ["get", "_color"], "fill-opacity": ["get", "_opacity"] },
         },
         beforeLabelsId
       );
@@ -541,41 +709,22 @@ async function init() {
           id: "hex-outline",
           type: "line",
           source: "hexes",
-          paint: {
-            "line-color": "rgba(255,255,255,0.12)",
-            "line-width": 0.5,
-          },
+          paint: { "line-color": "rgba(255,255,255,0.12)", "line-width": 0.5 },
         },
         beforeLabelsId
       );
 
-      map.addSource("highlights", {
-        type: "geojson",
-        data: { type: "FeatureCollection", features: [] },
-      });
+      map.addSource("highlights", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
       map.addLayer({
         id: "hl-stroke",
         type: "line",
         source: "highlights",
         paint: {
-          "line-color": [
-            "match",
-            ["get", "hl_role"],
-            "selected", "#ffffff",
-            "compare", "#34d399",
-            "#fde047",
-          ],
-          "line-width": [
-            "match",
-            ["get", "hl_role"],
-            "selected", 3.5,
-            "compare", 3.0,
-            2.2,
-          ],
+          "line-color": ["match", ["get", "hl_role"], "selected", "#ffffff", "compare", "#34d399", "#fde047"],
+          "line-width": ["match", ["get", "hl_role"], "selected", 3.5, "compare", 3.0, 2.2],
         },
       });
 
-      // Landmark point pins
       const lmGeo = {
         type: "FeatureCollection",
         features: state.bundle.landmarks.map((lm) => ({
@@ -601,16 +750,21 @@ async function init() {
       map.on("mousemove", "hex-fill", (e) => {
         map.getCanvas().style.cursor = "pointer";
         const p = e.features[0].properties;
-        const simTxt =
-          state.lastSims && state.selectedIdx !== null
-            ? `<br/>Similarity: <b>${state.lastSims[p.idx].toFixed(3)}</b>`
-            : "";
+        let extra = "";
+        if (state.mode === "influence") {
+          const cfg = INFLUENCE_LENSES[state.influenceLens];
+          extra = `<br/>${cfg.label}: <b>${cfg.fmt(p[state.influenceLens] || 0)}</b>`;
+        } else if (state.lastSims && state.selectedIdx !== null) {
+          extra = `<br/>Similarity: <b>${state.lastSims[p.idx].toFixed(3)}</b>`;
+        }
+        const geoTxt = p.elev !== undefined ? ` · ${Math.round(p.elev)}m` : "";
+        const incTxt = p.inc_k !== undefined ? ` · $${Math.round(p.inc_k)}k` : "";
         popup
           .setLngLat(e.lngLat)
           .setHTML(
             `<div style="color:#0f172a;font-size:12px;line-height:1.35;">
-              <b>${describeHexShort(p)}</b>${simTxt}
-              <br/>Bldg ${(p.bldg_r * 100).toFixed(1)}% · POI ${Math.round(p.poi_d)}/km²
+              <b>${describeHexShort(p)}</b>${extra}
+              <br/>Bldg ${(p.bldg_r * 100).toFixed(1)}%${geoTxt}${incTxt}
             </div>`
           )
           .addTo(map);
@@ -620,20 +774,10 @@ async function init() {
         popup.remove();
       });
 
-      map.on("click", "hex-fill", (e) => {
-        const idx = e.features[0].properties.idx;
-        selectHex(idx, false);
-      });
+      map.on("click", "hex-fill", (e) => selectHex(e.features[0].properties.idx, false));
 
-      // Default initial selection: Clarendon (so Bethesda & inner-ring transit twins immediately shine)
-      const defaultLm =
-        state.bundle.landmarks.find((l) => l.id === "clarendon") || state.bundle.landmarks[0];
-      if (defaultLm) {
-        selectHex(defaultLm.idx, false);
-      } else {
-        selectHex(0, false);
-      }
-
+      const defaultLm = state.bundle.landmarks.find((l) => l.id === "clarendon") || state.bundle.landmarks[0];
+      selectHex(defaultLm ? defaultLm.idx : 0, false);
       document.getElementById("loading").classList.add("hidden");
     });
   } catch (err) {

@@ -10,6 +10,7 @@ from spatial_vectors.config import StudyAreaConfig
 from spatial_vectors.data.grid import build_h3_adjacency_pairs, build_h3_grid
 from spatial_vectors.models.baseline import TabularHexAutoencoder
 from spatial_vectors.models.hetero_gnn import SpatialHeteroGraphMAE
+from spatial_vectors.models.multimodal_gnn import MultiScaleGatedHeteroGraphMAE
 from spatial_vectors.train import _compute_hex_neighbor_target
 
 
@@ -117,3 +118,45 @@ def test_tabular_baseline_forward_and_encode() -> None:
     loss.backward()
     z = model.encode(data["hex"].x)
     assert z.shape == (data["hex"].num_nodes, 16)
+
+
+def test_multiscale_gated_hetero_gnn_modes() -> None:
+    data = _make_synthetic_hetero_graph()
+    n_hex = data["hex"].num_nodes
+    data["hex"].x_terrain = torch.randn(n_hex, 8)
+    data["hex"].x_census_flat = torch.randn(n_hex, 14)
+    data["hex"].x_null_smooth = torch.randn(n_hex, 6)
+    data["hex"].primary_tract_idx = torch.arange(n_hex) % 4
+    data["tract"].x = torch.randn(4, 14)
+    data["tract"].num_nodes = 4
+    tr_src = torch.arange(n_hex) % 4
+    hx_dst = torch.arange(n_hex)
+    data["tract", "contains", "hex"].edge_index = torch.stack([tr_src, hx_dst], dim=0)
+    data["hex", "in_tract", "tract"].edge_index = torch.stack([hx_dst, tr_src], dim=0)
+    data["tract", "adjacent_tract", "tract"].edge_index = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 0]])
+
+    in_dims = {nt: int(data[nt].x.shape[1]) for nt in data.node_types if nt != "tract"}
+    osm_edge_types = [et for et in data.edge_types if et[0] != "tract" and et[2] != "tract"]
+    nbr_target = _compute_hex_neighbor_target(data)
+
+    for census_mode, use_null in [("hierarchical", False), ("naive_flat", False), ("hierarchical", True)]:
+        model = MultiScaleGatedHeteroGraphMAE(
+            in_dims=in_dims,
+            osm_edge_types=osm_edge_types,
+            terrain_dim=8,
+            census_dim=14,
+            null_dim=6,
+            use_terrain=True,
+            census_mode=census_mode,
+            use_null_control=use_null,
+            hidden_dim=32,
+            embed_dim=16,
+            num_layers=3,
+        )
+        loss, _metrics = model.forward_loss(data, hex_neighbor_target=nbr_target)
+        assert torch.isfinite(loss)
+        loss.backward()
+        z, gates = model.encode_with_gates(data)
+        assert z.shape == (n_hex, 16)
+        assert gates.shape == (n_hex, len(model.modalities))
+        assert torch.allclose(gates.sum(dim=-1), torch.ones(n_hex), atol=1e-4)
